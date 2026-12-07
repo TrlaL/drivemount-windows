@@ -27,7 +27,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -50,7 +49,9 @@ func binDir() string { return filepath.Join(appDir(), "bin") }
 // Версия в имени файла: после обновления программы скачается нужный rclone.
 func rclonePath() string { return filepath.Join(binDir(), "rclone-"+rcloneVersion+".exe") }
 func rcloneConf() string { return filepath.Join(appDir(), "rclone.conf") }
-func logPath() string    { return filepath.Join(appDir(), "rclone.log") }
+
+// logPath — лог rclone для диска с данным ID.
+func logPath(id string) string { return filepath.Join(appDir(), "rclone-"+id+".log") }
 
 func cacheDir() string {
 	dir, err := os.UserCacheDir() // %LOCALAPPDATA%
@@ -199,8 +200,12 @@ func installWinFsp(progress func(string)) error {
 	return nil
 }
 
+var depsMu sync.Mutex // диски подключаются параллельно, а скачивать нужно один раз
+
 // ensureDeps скачивает rclone и ставит WinFsp, если их ещё нет.
 func ensureDeps(progress func(string)) error {
+	depsMu.Lock()
+	defer depsMu.Unlock()
 	if !rcloneInstalled() {
 		if err := installRclone(progress); err != nil {
 			return err
@@ -287,6 +292,10 @@ func (t *target) env(obscuredPass string) []string {
 // сервера (host_keys). Ключ запоминается при первом успешном входе; если потом
 // он другой, rclone прерывает подключение до отправки пароля.
 // Адрес, логин и пароль в этот файл не попадают.
+
+// confMu: запоминая ключ, rclone перезаписывает rclone.conf целиком, поэтому
+// параллельно с этим файл нельзя ни читать, ни менять.
+var confMu sync.Mutex
 
 func (t *target) hostSection() string {
 	sum := sha256.Sum256([]byte(strings.ToLower(net.JoinHostPort(t.Host, t.Port))))
@@ -420,6 +429,9 @@ func testTarget(t *target, pass string, newKey bool) error {
 	env := t.env(ob)
 	pin := false
 	if t.Type == "sftp" {
+		confMu.Lock()
+		unlock := sync.OnceFunc(confMu.Unlock)
+		defer unlock()
 		section, pinned, err := t.hostKeyState()
 		if err == nil && !section {
 			err = t.addHostSection()
@@ -429,6 +441,8 @@ func testTarget(t *target, pass string, newKey bool) error {
 		}
 		if pin = newKey || !pinned; pin {
 			env = append(env, pinEnv...)
+		} else {
+			unlock()
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -580,15 +594,14 @@ func setExplorerLabel(share, label string) {
 
 type mountProc struct {
 	cmd            *exec.Cmd
-	letter         string
+	log            string
 	rcAddr         string
 	rcUser, rcPass string
 	done           chan struct{}
-	stopping       atomic.Bool
 }
 
-func lastLogError(t *target) error {
-	b, err := os.ReadFile(logPath())
+func lastLogError(t *target, log string) error {
+	b, err := os.ReadFile(log)
 	if err != nil || len(b) == 0 {
 		return errors.New("rclone завершился без объяснений")
 	}
@@ -608,9 +621,13 @@ func lastLogError(t *target) error {
 }
 
 // startMount запускает rclone mount и ждёт, пока диск появится в системе.
-func startMount(t *target, obscuredPass, letter, label string) (*mountProc, error) {
+// share — имя для UNC-пути, у каждого диска своё; label — имя в Проводнике.
+func startMount(t *target, obscuredPass, id, letter, share, label string) (*mountProc, error) {
 	if t.Type == "sftp" { // без записанного ключа rclone не проверял бы сервер
-		if _, pinned, err := t.hostKeyState(); err != nil || !pinned {
+		confMu.Lock()
+		_, pinned, err := t.hostKeyState()
+		confMu.Unlock()
+		if err != nil || !pinned {
 			return nil, errors.New("ключ сервера не сохранён — подключись ещё раз")
 		}
 	}
@@ -622,16 +639,15 @@ func startMount(t *target, obscuredPass, letter, label string) (*mountProc, erro
 		return nil, err
 	}
 	m := &mountProc{
-		letter: letter,
+		log:    logPath(id),
 		rcAddr: fmt.Sprintf("127.0.0.1:%d", port),
 		rcUser: randomHex(8),
 		rcPass: randomHex(16),
 		done:   make(chan struct{}),
 	}
-	share := shareName(label)
-	// в логе только этот запуск, прошлый лог — в rclone.old.log
-	if err := os.Rename(logPath(), filepath.Join(appDir(), "rclone.old.log")); err != nil {
-		_ = os.Remove(logPath())
+	// в логе только этот запуск, прошлый лог — в .old
+	if err := os.Rename(m.log, m.log+".old"); err != nil {
+		_ = os.Remove(m.log)
 	}
 
 	args := []string{
@@ -643,7 +659,7 @@ func startMount(t *target, obscuredPass, letter, label string) (*mountProc, erro
 		"--cache-dir", cacheDir(),
 		"--dir-cache-time", "30s",
 		"--contimeout", "15s", "--timeout", "1m",
-		"--log-file", logPath(), "--log-level", "NOTICE",
+		"--log-file", m.log, "--log-level", "NOTICE",
 		"--rc", "--rc-addr", m.rcAddr,
 	}
 	env := append(t.env(obscuredPass), "RCLONE_RC_USER="+m.rcUser, "RCLONE_RC_PASS="+m.rcPass)
@@ -662,7 +678,7 @@ func startMount(t *target, obscuredPass, letter, label string) (*mountProc, erro
 	for time.Now().Before(deadline) {
 		select {
 		case <-m.done:
-			return nil, lastLogError(t)
+			return nil, lastLogError(t, m.log)
 		default:
 		}
 		if driveExists(letter) {
@@ -672,7 +688,7 @@ func startMount(t *target, obscuredPass, letter, label string) (*mountProc, erro
 		time.Sleep(300 * time.Millisecond)
 	}
 	m.kill()
-	e := lastLogError(t)
+	e := lastLogError(t, m.log)
 	return nil, fmt.Errorf("диск не появился за 30 секунд (%v)", e)
 }
 
@@ -764,8 +780,8 @@ func (m *mountProc) pushUploads(items []queueItem, base map[int64]int) bool {
 }
 
 // uploadError ищет в логе, почему файл не загрузился.
-func uploadError(name string) string {
-	b, err := os.ReadFile(logPath())
+func (m *mountProc) uploadError(name string) string {
+	b, err := os.ReadFile(m.log)
 	if err != nil {
 		return ""
 	}
@@ -784,35 +800,60 @@ func uploadError(name string) string {
 	return ""
 }
 
-// stuckInfo — что показать пользователю, когда файлы не догружаются.
+// stuckInfo — файлы, которые не удаётся отправить на сервер.
 type stuckInfo struct {
-	Count  int    // 0 — неизвестно, rclone не отвечает
+	Count  int
 	Name   string // один из файлов
-	Reason string // ошибка rclone, если была
+	Reason string // ошибка rclone
+}
+
+// failedUploads — файлы, отправка которых уже срывалась. nil — таких нет.
+func (m *mountProc) failedUploads() *stuckInfo {
+	_, items, err := m.pendingUploads()
+	if err != nil {
+		return nil
+	}
+	var info *stuckInfo
+	for _, it := range items {
+		if it.Tries == 0 || (it.Uploading && it.Tries == 1) {
+			continue
+		}
+		reason := m.uploadError(it.Name)
+		if reason == "" {
+			continue
+		}
+		if info == nil {
+			info = &stuckInfo{Name: it.Name, Reason: reason}
+		}
+		info.Count++
+	}
+	return info
+}
+
+// retryUploads просит отправить все ожидающие файлы прямо сейчас.
+func (m *mountProc) retryUploads() {
+	if _, items, err := m.pendingUploads(); err == nil {
+		m.pushUploads(items, map[int64]int{})
+	}
 }
 
 type stopAnswer int
 
 const (
 	answerKeep  stopAnswer = iota // оставить диск подключённым
-	answerWait                    // ждать дальше
-	answerForce                   // отключить сейчас
+	answerWait                    // попробовать ещё
+	answerForce                   // отключить, не дожидаясь
 )
 
-// stop отключает диск, дождавшись загрузки файлов. Если они не грузятся или
-// это длится дольше минуты, решает пользователь (ask).
-// Возвращает false, если диск остался подключён.
-func (m *mountProc) stop(progress func(pending int), ask func(stuckInfo) stopAnswer) bool {
-	if !m.running() {
-		return true
-	}
-	if !m.stopping.CompareAndSwap(false, true) {
-		return false // уже отключается
-	}
+// stop отключает диск, дождавшись загрузки файлов. Ожидание можно прервать
+// через answers. report вызывается, когда файлы не грузятся (info) или когда
+// ожидание затянулось (nil). Возвращает false, если диск остался подключён.
+func (m *mountProc) stop(answers <-chan stopAnswer, progress func(pending int), report func(*stuckInfo)) bool {
 	base := map[int64]int{}
-	deadline := time.Now().Add(time.Minute)
-	force := false
-	for !force && m.running() {
+	stuck, slow := false, false
+	started := time.Now()
+wait:
+	for m.running() {
 		n, items, err := m.pendingUploads()
 		if err == nil && n == 0 {
 			break
@@ -820,26 +861,32 @@ func (m *mountProc) stop(progress func(pending int), ask func(stuckInfo) stopAns
 		if err == nil {
 			progress(n)
 		}
-		if m.pushUploads(items, base) || time.Now().After(deadline) {
-			info := stuckInfo{Count: n}
+		if !stuck && m.pushUploads(items, base) {
+			stuck = true
+			info := &stuckInfo{Count: n, Name: items[0].Name}
 			for _, it := range items {
-				if info.Reason == "" {
-					info.Name, info.Reason = it.Name, uploadError(it.Name)
+				if r := m.uploadError(it.Name); r != "" {
+					info.Name, info.Reason = it.Name, r
+					break
 				}
 			}
-			switch ask(info) {
+			report(info)
+		}
+		if !slow && !stuck && time.Since(started) > time.Minute {
+			slow = true
+			report(nil)
+		}
+		select {
+		case a := <-answers:
+			switch a {
 			case answerForce:
-				force = true
-			case answerWait:
-				base = map[int64]int{}
-				deadline = time.Now().Add(10 * time.Minute)
-			default:
-				m.stopping.Store(false)
+				break wait
+			case answerKeep:
 				return !m.running()
 			}
-			continue
+			base, stuck = map[int64]int{}, false
+		case <-time.After(time.Second):
 		}
-		time.Sleep(time.Second)
 	}
 	_ = m.rc("core/quit", map[string]any{}, nil)
 	select {

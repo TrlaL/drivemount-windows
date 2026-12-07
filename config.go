@@ -21,14 +21,31 @@ const appName = "DriveMount"
 // ---------------- настройки ----------------
 
 type Config struct {
+	Disks     []*DiskConfig `json:"disks"`
+	Autostart bool          `json:"autostart"`
+	Tray      bool          `json:"tray"`
+}
+
+type DiskConfig struct {
+	ID          string `json:"id"`         // имя записи с паролем и лога
 	ServerType  string `json:"serverType"` // "nextcloud" | "webdav" | "sftp"
 	URL         string `json:"url"`
 	User        string `json:"user"`
 	Letter      string `json:"letter"`
 	Label       string `json:"label"`
-	Autostart   bool   `json:"autostart"`
 	SavePass    bool   `json:"savePass"`
-	Tray        bool   `json:"tray"`
+	AutoConnect bool   `json:"autoConnect"` // подключать при запуске программы
+	Reconnect   bool   `json:"reconnect"`
+}
+
+// oldConfig — настройки версий, где диск был только один.
+type oldConfig struct {
+	ServerType  string `json:"serverType"`
+	URL         string `json:"url"`
+	User        string `json:"user"`
+	Letter      string `json:"letter"`
+	Label       string `json:"label"`
+	SavePass    bool   `json:"savePass"`
 	Reconnect   bool   `json:"reconnect"`
 	WantMounted bool   `json:"wantMounted"`
 }
@@ -46,28 +63,67 @@ func appDir() string { return filepath.Join(configRoot(), appName) }
 // Папки предыдущих версий программы, от новой к старой.
 var legacyNames = []string{"WebDAVMount", "NextcloudMount"}
 
+func configPath() string { return filepath.Join(appDir(), "config.json") }
+
 func loadConfig() *Config {
-	c := &Config{Label: "Облако", Autostart: true, SavePass: true, Tray: true, Reconnect: true}
-	b, err := os.ReadFile(filepath.Join(appDir(), "config.json"))
+	c := &Config{Autostart: true, Tray: true}
+	b, err := os.ReadFile(configPath())
 	for i := 0; err != nil && i < len(legacyNames); i++ {
 		b, err = os.ReadFile(filepath.Join(configRoot(), legacyNames[i], "config.json"))
 	}
-	if err == nil {
-		_ = json.Unmarshal(b, c)
+	if err != nil {
+		return c
 	}
-	if c.ServerType == "" {
-		c.ServerType = "sftp"
-		if c.URL != "" { // NextcloudMount умел только Nextcloud
-			c.ServerType = "nextcloud"
-		}
+	if json.Unmarshal(b, c) != nil {
+		// Не потерять список дисков, если файл повреждён.
+		_ = os.WriteFile(configPath()+".bad", b, 0o600)
+		return &Config{Autostart: true, Tray: true}
+	}
+	if c.Disks == nil {
+		c.migrate(b)
 	}
 	return c
 }
 
-func (c *Config) save() {
+// migrate переносит единственный диск и его пароль из старых настроек.
+func (c *Config) migrate(b []byte) {
+	o := oldConfig{Label: "Облако", SavePass: true, Reconnect: true}
+	if json.Unmarshal(b, &o) != nil || o.URL == "" || o.User == "" || o.Letter == "" {
+		return
+	}
+	if o.ServerType == "" { // NextcloudMount умел только Nextcloud
+		o.ServerType = "nextcloud"
+	}
+	d := &DiskConfig{ID: randomHex(6), ServerType: o.ServerType, URL: o.URL, User: o.User, Letter: o.Letter,
+		Label: o.Label, SavePass: o.SavePass, AutoConnect: o.WantMounted, Reconnect: o.Reconnect}
+	host := ""
+	if t, err := parseTarget(d.ServerType, d.URL, d.User); err == nil {
+		host = t.Host
+		if p := oldPassword(host, d.User); p != "" {
+			savePassword(d, p)
+		}
+	}
+	c.Disks = []*DiskConfig{d}
 	_ = os.MkdirAll(appDir(), 0o700)
-	b, _ := json.MarshalIndent(c, "", "  ")
-	_ = os.WriteFile(filepath.Join(appDir(), "config.json"), b, 0o600)
+	_ = os.WriteFile(filepath.Join(appDir(), "config.v1.json"), b, 0o600) // на случай отката
+	if c.save() == nil && host != "" && loadPassword(d) != "" {
+		deleteOldPasswords(host, d.User)
+	}
+}
+
+func (c *Config) save() error {
+	if err := os.MkdirAll(appDir(), 0o700); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := configPath() + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, configPath())
 }
 
 // ---------------- адрес сервера ----------------
@@ -222,6 +278,16 @@ func regGetString(root uintptr, path, name string) string {
 	return syscall.UTF16ToString(buf)
 }
 
+// systemDark: в Windows выбрана тёмная тема для приложений.
+func systemDark() bool {
+	v, size := uint32(1), uint32(4)
+	r, _, _ := pRegGetValueW.Call(HKEY_CURRENT_USER,
+		uintptr(unsafe.Pointer(w(`Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`))),
+		uintptr(unsafe.Pointer(w("AppsUseLightTheme"))), 0x10, // RRF_RT_REG_DWORD
+		0, uintptr(unsafe.Pointer(&v)), uintptr(unsafe.Pointer(&size)))
+	return r == 0 && v == 0
+}
+
 const runKey = `Software\Microsoft\Windows\CurrentVersion\Run`
 
 func setAutostart(on bool) {
@@ -241,17 +307,23 @@ func setAutostart(on bool) {
 
 // ---------------- пароли (Диспетчер учётных данных) ----------------
 
-func credTarget(prefix, host, user string) string { return prefix + ":" + user + "@" + host }
+func credName(d *DiskConfig) string { return appName + ":" + d.ID }
 
-func savePassword(host, user, pass string) {
+func savePassword(d *DiskConfig, pass string) {
 	b := []byte(pass)
-	c := credential{Type: 1, TargetName: w(credTarget(appName, host, user)), UserName: w(user), Persist: 2,
+	c := credential{Type: 1, TargetName: w(credName(d)), UserName: w(d.User), Persist: 2,
 		BlobSize: uint32(len(b))}
 	if len(b) > 0 {
 		c.Blob = &b[0]
 	}
 	pCredWriteW.Call(uintptr(unsafe.Pointer(&c)), 0)
 }
+
+func loadPassword(d *DiskConfig) string { return readCred(credName(d)) }
+
+func deletePassword(d *DiskConfig) { deleteCred(credName(d)) }
+
+func deleteCred(t string) { pCredDeleteW.Call(uintptr(unsafe.Pointer(w(t))), 1, 0) }
 
 func readCred(t string) string {
 	var pc *credential
@@ -266,23 +338,28 @@ func readCred(t string) string {
 	return string(unsafe.Slice(pc.Blob, pc.BlobSize))
 }
 
-// loadPassword читает пароль; если его сохранила старая версия — переносит.
-func loadPassword(host, user string) string {
-	if p := readCred(credTarget(appName, host, user)); p != "" {
-		return p
+// Раньше пароль хранился под именем «программа:логин@сервер».
+func oldPasswordNames(host, user string) []string {
+	var out []string
+	for _, n := range append([]string{appName}, legacyNames...) {
+		out = append(out, n+":"+user+"@"+host)
 	}
-	for _, old := range legacyNames {
-		if p := readCred(credTarget(old, host, user)); p != "" {
-			savePassword(host, user, p)
-			pCredDeleteW.Call(uintptr(unsafe.Pointer(w(credTarget(old, host, user)))), 1, 0)
+	return out
+}
+
+func oldPassword(host, user string) string {
+	for _, t := range oldPasswordNames(host, user) {
+		if p := readCred(t); p != "" {
 			return p
 		}
 	}
 	return ""
 }
 
-func deletePassword(host, user string) {
-	pCredDeleteW.Call(uintptr(unsafe.Pointer(w(credTarget(appName, host, user)))), 1, 0)
+func deleteOldPasswords(host, user string) {
+	for _, t := range oldPasswordNames(host, user) {
+		deleteCred(t)
+	}
 }
 
 // ---------------- запуск с правами администратора ----------------

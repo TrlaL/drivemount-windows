@@ -111,10 +111,21 @@ const (
 	WM_RBUTTONUP      = 0x0205
 	WM_DPICHANGED     = 0x02E0
 	WM_APP            = 0x8000
-	EN_CHANGE         = 0x0300
-	CBN_SELCHANGE     = 0x0001
 	SWP_NOZORDER      = 0x0004
 	SWP_NOACTIVATE    = 0x0010
+	SWP_NOMOVE        = 0x0002
+	WM_SETFOCUS       = 0x0007
+	WM_PAINT          = 0x000F
+	WM_ERASEBKGND     = 0x0014
+	WM_SETTINGCHANGE  = 0x001A
+	WM_SETCURSOR      = 0x0020
+	WM_DRAWITEM       = 0x002B
+	WM_KEYDOWN        = 0x0100
+	WM_VSCROLL        = 0x0115
+	WM_CTLCOLOREDIT   = 0x0133
+	WM_LBUTTONDOWN    = 0x0201
+	WM_MOUSEWHEEL     = 0x020A
+	EM_SETREADONLY    = 0x00CF
 
 	WS_OVERLAPPED       = 0x00000000
 	WS_CAPTION          = 0x00C00000
@@ -124,29 +135,19 @@ const (
 	WS_VISIBLE          = 0x10000000
 	WS_TABSTOP          = 0x00010000
 	WS_VSCROLL          = 0x00200000
-	WS_EX_CLIENTEDGE    = 0x00000200
+	WS_CLIPCHILDREN     = 0x02000000
+	WS_CLIPSIBLINGS     = 0x04000000
 	WS_EX_CONTROLPARENT = 0x00010000
 
-	ES_PASSWORD      = 0x0020
-	ES_AUTOHSCROLL   = 0x0080
-	CBS_DROPDOWNLIST = 0x0003
-	BS_DEFPUSHBUTTON = 0x0001
-	BS_AUTOCHECKBOX  = 0x0003
-
-	BM_GETCHECK        = 0x00F0
-	BM_SETCHECK        = 0x00F1
-	CB_ADDSTRING       = 0x0143
-	CB_GETCURSEL       = 0x0147
-	CB_GETLBTEXT       = 0x0148
-	CB_SETCURSEL       = 0x014E
-	CB_FINDSTRINGEXACT = 0x0158
+	ES_PASSWORD    = 0x0020
+	ES_AUTOHSCROLL = 0x0080
+	BS_OWNERDRAW   = 0x000B
+	BS_NOTIFY      = 0x4000
 
 	SW_HIDE       = 0
 	SW_SHOWNORMAL = 1
 	SW_SHOW       = 5
 	SW_RESTORE    = 9
-
-	COLOR_WINDOW = 5
 
 	MF_STRING       = 0x0000
 	MF_GRAYED       = 0x0001
@@ -366,15 +367,9 @@ func copyUTF16(dst []uint16, s string) {
 	copy(dst, u)
 }
 
-func messageBox(text, title string) {
-	pMessageBoxW.Call(0, uintptr(unsafe.Pointer(w(text))), uintptr(unsafe.Pointer(w(title))), 0x40)
-}
-
 const (
-	MB_YESNOCANCEL = 0x3
-	MB_YESNO       = 0x4
-	IDYES          = 6
-	IDNO           = 7
+	MB_YESNO = 0x4
+	IDYES    = 6
 )
 
 // askBox задаёт вопрос; по умолчанию выбрана вторая кнопка («Нет»).
