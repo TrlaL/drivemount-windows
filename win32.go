@@ -369,3 +369,17 @@ func copyUTF16(dst []uint16, s string) {
 func messageBox(text, title string) {
 	pMessageBoxW.Call(0, uintptr(unsafe.Pointer(w(text))), uintptr(unsafe.Pointer(w(title))), 0x40)
 }
+
+const (
+	MB_YESNOCANCEL = 0x3
+	MB_YESNO       = 0x4
+	IDYES          = 6
+	IDNO           = 7
+)
+
+// askBox задаёт вопрос; по умолчанию выбрана вторая кнопка («Нет»).
+func askBox(owner uintptr, text, title string, buttons uintptr) int {
+	const flags = 0x30 | 0x100 | 0x10000 // MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND
+	r, _, _ := pMessageBoxW.Call(owner, uintptr(unsafe.Pointer(w(text))), uintptr(unsafe.Pointer(w(title))), buttons|flags)
+	return int(r)
+}

@@ -4,6 +4,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -379,6 +380,71 @@ func progressFn() func(string) {
 	return func(msg string) { runOnUI(func() { setStatus(stBusy, msg) }) }
 }
 
+func uploadProgressFn() func(int) {
+	progress := progressFn()
+	return func(n int) { progress(fmt.Sprintf("Догружаю на сервер файлов: %d…", n)) }
+}
+
+// askStuck спрашивает, что делать, если файлы не догружаются. Вызывать не из потока окна.
+func askStuck(i stuckInfo) stopAnswer {
+	text := "Не удаётся узнать, все ли файлы загружены на сервер: rclone не отвечает."
+	if i.Count > 0 {
+		text = fmt.Sprintf("Ещё не загружено на сервер файлов: %d.", i.Count)
+	}
+	if i.Name != "" {
+		text += "\n\nФайл: " + i.Name
+	}
+	if i.Reason != "" {
+		text += "\nОшибка: " + i.Reason
+	}
+	text += "\n\nОтключить диск сейчас?\n\n" +
+		"Да — отключить. Файлы останутся в кэше на этом компьютере и догрузятся, " +
+		"когда снова подключишься с тем же адресом, логином и паролем.\n" +
+		"Нет — подождать ещё.\n" +
+		"Отмена — оставить диск подключённым."
+	ch := make(chan stopAnswer, 1)
+	runOnUI(func() {
+		showMain()
+		switch askBox(app.hwnd, text, appName, MB_YESNOCANCEL) {
+		case IDYES:
+			ch <- answerForce
+		case IDNO:
+			ch <- answerWait
+		default:
+			ch <- answerKeep
+		}
+	})
+	return <-ch
+}
+
+// checkTarget проверяет подключение. Если ключ SFTP-сервера изменился, в
+// интерактивном режиме спрашивает, доверять ли новому. Вызывать не из потока окна.
+func checkTarget(t *target, pass string, interactive bool) error {
+	err := testTarget(t, pass, false)
+	var hk *hostKeyError
+	if !interactive || !errors.As(err, &hk) {
+		return err
+	}
+	text := "Ключ сервера " + t.Host + " не совпадает с запомненным.\n\n"
+	if hk.New != "" {
+		text += "Был: " + hk.Old + "\nСтал: " + hk.New + "\n\n"
+	}
+	text += "Так бывает после переустановки сервера. Но это может быть и чужой сервер, " +
+		"который пытается перехватить пароль. Пароль пока не отправлен.\n\n" +
+		"Доверять новому ключу? Если не знаешь, почему он изменился, выбери «Нет»."
+	ch := make(chan bool, 1)
+	runOnUI(func() {
+		showMain()
+		ch <- askBox(app.hwnd, text, appName, MB_YESNO) == IDYES
+	})
+	if !<-ch {
+		return err
+	}
+	return testTarget(t, pass, true)
+}
+
+var errKept = errors.New("диск оставлен подключённым")
+
 // ---------------- действия ----------------
 
 func testConnection() {
@@ -401,7 +467,7 @@ func testConnection() {
 		err := ensureDeps(progressFn())
 		if err == nil {
 			runOnUI(func() { setStatus(stBusy, "Проверяю…") })
-			err = testTarget(t, f.pass)
+			err = checkTarget(t, f.pass, true)
 		}
 		var u *usage
 		if err == nil {
@@ -462,7 +528,7 @@ func connect(silent bool) {
 		err := ensureDeps(progress)
 		if err == nil {
 			progress("Проверяю подключение…")
-			err = testTarget(t, f.pass)
+			err = checkTarget(t, f.pass, !silent)
 		}
 		var ob string
 		if err == nil {
@@ -470,8 +536,16 @@ func connect(silent bool) {
 		}
 		if err == nil && old != nil {
 			progress("Отключаю старый диск…")
-			old.stop(2*time.Minute, func(n int) { progress(fmt.Sprintf("Догружаю на сервер файлов: %d…", n)) })
-			oldStopped = true
+			if old.stop(uploadProgressFn(), askStuck) {
+				oldStopped = true
+				progress("Подключаю диск…")
+				// Windows освобождает букву не мгновенно
+				for i := 0; i < 20 && old.letter == f.letter && driveExists(f.letter); i++ {
+					time.Sleep(250 * time.Millisecond)
+				}
+			} else {
+				err = errKept
+			}
 		}
 		if err == nil {
 			removeWindowsMapping(f.letter) // подключение, оставшееся от WebDAV Mount
@@ -494,6 +568,12 @@ func connect(silent bool) {
 			if oldStopped && app.mount == old {
 				app.mount = nil
 				setMounted(false)
+			}
+			if err == errKept {
+				if app.mounted {
+					showMountedStatus()
+				}
+				return
 			}
 			if err != nil {
 				setStatus(stErr, "✕ "+err.Error())
@@ -540,7 +620,7 @@ func watchMount(m *mountProc) {
 	go func() {
 		<-m.done
 		runOnUI(func() {
-			if app.mount != m || m.stopping {
+			if app.mount != m || m.stopping.Load() {
 				return
 			}
 			app.mount = nil
@@ -565,6 +645,7 @@ func applyLabelOnly() {
 }
 
 // unmount отключает диск, дождавшись загрузки файлов, и вызывает then.
+// Если пользователь решил оставить диск подключённым, then не вызывается.
 func unmount(then func()) {
 	m := app.mount
 	if m == nil {
@@ -573,11 +654,17 @@ func unmount(then func()) {
 	}
 	setBusy(true)
 	setStatus(stBusy, "Отключаю диск…")
-	progress := progressFn()
 	go func() {
-		m.stop(10*time.Minute, func(n int) { progress(fmt.Sprintf("Догружаю на сервер файлов: %d…", n)) })
+		stopped := m.stop(uploadProgressFn(), askStuck)
 		runOnUI(func() {
 			setBusy(false)
+			if !stopped {
+				app.exiting = false
+				if app.mounted {
+					showMountedStatus()
+				}
+				return
+			}
 			if app.mount == m {
 				app.mount = nil
 			}
@@ -599,6 +686,16 @@ func disconnect() {
 }
 
 func exitApp() {
+	// Диск уже отключается и ждёт загрузки — дать выйти, не дожидаясь.
+	if app.mount != nil && app.mount.stopping.Load() {
+		if askBox(app.hwnd, "Диск ещё отключается, часть файлов может быть не загружена на сервер.\n"+
+			"Они останутся в кэше и догрузятся при следующем подключении.\n\nВыйти, не дожидаясь?",
+			appName, MB_YESNO) == IDYES {
+			app.exiting = true
+			pDestroyWindow.Call(app.hwnd)
+		}
+		return
+	}
 	if app.exiting {
 		return
 	}
