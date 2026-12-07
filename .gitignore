@@ -1,0 +1,9 @@
+# build output
+*.exe
+*.zip
+
+# editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
