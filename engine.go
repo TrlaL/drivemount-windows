@@ -366,6 +366,14 @@ func parseHostKeyError(out string) *hostKeyError {
 	return nil
 }
 
+// refusedError — сервер не пускает: пароль не подходит или наш IP заблокирован.
+// Повторять такие попытки сами нельзя: защита сервера (SFTPGo defender,
+// fail2ban, Nextcloud brute-force) банит за них IP и продлевает бан, если
+// заблокированный адрес продолжает стучаться.
+type refusedError struct{ msg string }
+
+func (e *refusedError) Error() string { return e.msg }
+
 // explainError превращает вывод rclone в понятное сообщение.
 func explainError(t *target, out string) error {
 	if t != nil && t.Type == "sftp" {
@@ -378,9 +386,9 @@ func explainError(t *target, out string) error {
 	case strings.Contains(low, "unable to authenticate"), strings.Contains(low, "401"),
 		strings.Contains(low, "unauthorized"), strings.Contains(low, "auth failed"):
 		if t != nil && t.Type == "nextcloud" {
-			return errors.New("неверный логин или пароль (при 2FA нужен пароль приложения)")
+			return &refusedError{"неверный логин или пароль (при 2FA нужен пароль приложения)"}
 		}
-		return errors.New("неверный логин или пароль")
+		return &refusedError{"неверный логин или пароль"}
 	case strings.Contains(low, "no such host"):
 		return errors.New("сервер не найден — проверь адрес (DNS)")
 	case strings.Contains(low, "connection refused"):
@@ -396,6 +404,13 @@ func explainError(t *target, out string) error {
 	case strings.Contains(low, "timeout"), strings.Contains(low, "deadline exceeded"),
 		strings.Contains(low, "network is unreachable"):
 		return errors.New("сервер не отвечает — проверь интернет и адрес")
+	case strings.Contains(low, "no common algorithm"):
+		return errors.New("сервер и rclone не договорились о шифровании SSH — сервер слишком старый или настроен нестандартно")
+	case strings.Contains(low, "handshake failed"), strings.Contains(low, "ssh_exchange_identification"):
+		// TCP-соединение открылось, но сервер оборвал его до входа: на Windows
+		// это "wsarecv: …принудительно разорвал…", "EOF" или "connection reset".
+		return &refusedError{"сервер оборвал SSH-соединение до входа — проверь порт (там должен быть SFTP, а не HTTP/FTP); " +
+			"если раньше работало, твой IP мог заблокировать сервер после неудачных входов (fail2ban, защита SFTPGo) — подожди или попроси админа"}
 	case strings.Contains(low, "winfsp"), strings.Contains(low, "cgofuse"):
 		return errors.New("драйвер WinFsp не работает — переустанови его или перезагрузи компьютер")
 	case strings.Contains(low, "already in use"), strings.Contains(low, "mountpoint path already exists"):
@@ -411,8 +426,12 @@ func explainError(t *target, out string) error {
 		if i := strings.Index(l, ": "); i > 0 && i < 40 {
 			l = strings.TrimSpace(l[i+2:])
 		}
-		if len(l) > 160 {
-			l = l[:160] + "…"
+		// причина у rclone в конце строки: убираем начало с именем раздела
+		if _, rest, ok := strings.Cut(l, "NewFs: "); ok {
+			l = rest
+		}
+		if r := []rune(l); len(r) > 200 {
+			l = "…" + string(r[len(r)-200:])
 		}
 		return errors.New("ошибка rclone: " + l)
 	}
@@ -480,6 +499,10 @@ func aboutTarget(t *target, obscuredPass string) (*usage, error) {
 	args := append([]string{"about", t.remote(), "--json"}, netFlags...)
 	out, err := rcloneCmd(ctx, t.env(obscuredPass), args...).Output()
 	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && len(ee.Stderr) > 0 {
+			return nil, explainError(t, string(ee.Stderr))
+		}
 		return nil, err
 	}
 	var a struct {
@@ -888,13 +911,56 @@ wait:
 		case <-time.After(time.Second):
 		}
 	}
+	m.quit()
+	return true
+}
+
+// quit завершает rclone: файлы, которые не успели загрузиться, остаются в
+// кэше и отправятся при следующем подключении.
+func (m *mountProc) quit() {
 	_ = m.rc("core/quit", map[string]any{}, nil)
 	select {
 	case <-m.done:
 	case <-time.After(15 * time.Second):
 		m.kill()
 	}
-	return true
+}
+
+// refusal читает новые строки лога (с *off) и ищет отказ сервера: неверный
+// пароль или разрыв соединения до входа. Пока диск подключён, rclone на каждое
+// обращение Проводника заново подключается к серверу, и с неверным паролем
+// быстро набирает столько неудачных входов, что сервер блокирует IP.
+func (m *mountProc) refusal(t *target, off *int64) error {
+	f, err := os.Open(m.log)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	if _, err := f.Seek(*off, io.SeekStart); err != nil {
+		return nil
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 1<<20))
+	if err != nil {
+		return nil
+	}
+	end := bytes.LastIndexByte(b, '\n')
+	if end < 0 {
+		return nil
+	}
+	*off += int64(end + 1)
+	for _, l := range strings.Split(string(b[:end]), "\n") {
+		low := strings.ToLower(l)
+		ssh := strings.Contains(low, "couldn't connect ssh") &&
+			(strings.Contains(low, "unable to authenticate") ||
+				strings.Contains(low, "handshake failed") && !strings.Contains(low, "timeout"))
+		if ssh || strings.Contains(low, "401 unauthorized") {
+			var re *refusedError
+			if err := explainError(t, l); errors.As(err, &re) {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (m *mountProc) kill() {

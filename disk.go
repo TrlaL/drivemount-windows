@@ -29,6 +29,9 @@ type disk struct {
 	online      bool
 	checking    bool
 	ticks       int
+	fails       int       // неудачных подключений подряд
+	nextTry     time.Time // раньше этого переподключаться не пробовать
+	refusedBy   error     // почему диск отключён программой: сервер перестал пускать
 
 	busy     bool   // подключается или отключается
 	stopping bool   // именно отключается
@@ -186,9 +189,17 @@ func (d *disk) connected(m *mountProc, t *target, ob string, u *usage, err error
 		d.share = ""
 		d.err = err.Error()
 		var hk *hostKeyError
-		if errors.As(err, &hk) || strings.HasPrefix(d.err, "неверный логин") {
-			d.want = false // повторять бесполезно, а сервер может заблокировать
+		var re *refusedError
+		if errors.As(err, &hk) || errors.As(err, &re) {
+			d.want = false // повторять бесполезно, а сервер заблокирует IP
 		}
+		// пауза перед следующей попыткой: 20 с, 40 с, 80 с… до 15 минут
+		d.fails++
+		delay := 15 * time.Minute
+		if d.fails <= 6 {
+			delay = min(delay, timerSeconds*time.Second<<(d.fails-1))
+		}
+		d.nextTry = time.Now().Add(delay)
 		if silent {
 			d.notifyError(d.err)
 		}
@@ -198,9 +209,26 @@ func (d *disk) connected(m *mountProc, t *target, ob string, u *usage, err error
 	d.mount, d.tgt, d.obscured, d.usage = m, t, ob, u
 	d.online, d.everMounted = true, true
 	d.ticks, d.balloon, d.problem = 0, "", nil
+	d.fails, d.nextTry = 0, time.Time{}
 	go func() {
 		<-m.done
 		runOnUI(func() { d.died(m) })
+	}()
+	go func() { // следим, не перестал ли сервер нас пускать
+		tk := time.NewTicker(2 * time.Second)
+		defer tk.Stop()
+		var off int64
+		for {
+			select {
+			case <-m.done:
+				return
+			case <-tk.C:
+			}
+			if err := m.refusal(t, &off); err != nil {
+				runOnUI(func() { d.refused(m, err) })
+				return
+			}
+		}
 	}()
 	refresh()
 	if silent {
@@ -217,13 +245,30 @@ func (d *disk) notifyError(text string) {
 	}
 }
 
+// refused — сервер перестал пускать подключённый диск (сменили пароль, забанили
+// IP). Отключаем диск сразу и сами больше не переподключаемся: каждая попытка
+// для сервера — ещё один неудачный вход.
+func (d *disk) refused(m *mountProc, err error) {
+	if d.mount != m || d.stopping {
+		return
+	}
+	d.want, d.refusedBy = false, err
+	d.notifyError(err.Error())
+	go m.quit() // дальше died() покажет причину
+}
+
 // died — rclone завершился сам (обрыв, ошибка).
 func (d *disk) died(m *mountProc) {
 	if d.mount != m || d.stopping {
 		return
 	}
 	d.unmounted()
-	d.err = "Диск отключился: " + lastLogError(d.tgt, m.log).Error()
+	reason := d.refusedBy
+	if reason == nil {
+		reason = lastLogError(d.tgt, m.log)
+	}
+	d.refusedBy = nil
+	d.err = "Диск отключился: " + reason.Error()
 	refresh()
 	exitIfDone()
 }
@@ -353,7 +398,8 @@ func (d *disk) tick() {
 	}
 	m := d.mount
 	if m == nil {
-		if d.want && (d.cfg.Reconnect || !d.everMounted) && d.pass != "" && depsReady() {
+		if d.want && (d.cfg.Reconnect || !d.everMounted) && d.pass != "" && depsReady() &&
+			time.Now().After(d.nextTry) {
 			d.connect(true, false)
 		}
 		return
@@ -365,13 +411,19 @@ func (d *disk) tick() {
 	go func() {
 		ok := reachable(t.Host, t.Port)
 		var u *usage
+		var aboutErr error
 		if ok && about {
-			u, _ = aboutTarget(t, ob)
+			u, aboutErr = aboutTarget(t, ob)
 		}
 		p := m.failedUploads()
 		runOnUI(func() {
 			d.checking = false
 			if d.mount != m || d.busy {
+				return
+			}
+			var re *refusedError
+			if errors.As(aboutErr, &re) {
+				d.refused(m, aboutErr)
 				return
 			}
 			switch {
